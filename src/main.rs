@@ -77,6 +77,8 @@ struct Shell {
     #[cfg(windows)]
     screenshot_deletes: (std::sync::mpsc::Sender<(std::path::PathBuf, Result<bool, String>)>, std::sync::mpsc::Receiver<(std::path::PathBuf, Result<bool, String>)>),
     #[cfg(windows)]
+    screenshot_cleanups: (std::sync::mpsc::Sender<(std::path::PathBuf, daozai::screenshot::cleanup::Report)>, std::sync::mpsc::Receiver<(std::path::PathBuf, daozai::screenshot::cleanup::Report)>),
+    #[cfg(windows)]
     autostart: bool,
     /// v0.5.4：蓝牙音频设备（后台线程推送）与音量回声的静默窗口。
     #[cfg(windows)]
@@ -199,6 +201,8 @@ impl Shell {
             #[cfg(windows)]
             screenshot_deletes: std::sync::mpsc::channel(),
             #[cfg(windows)]
+            screenshot_cleanups: std::sync::mpsc::channel(),
+            #[cfg(windows)]
             autostart,
             #[cfg(windows)]
             bt_rx: None,
@@ -318,6 +322,7 @@ impl Shell {
             }
         }
         for (path, result) in self.screenshot_deletes.1.try_iter().collect::<Vec<_>>() { self.app.screenshot_deleted(&path, result); }
+        for (root, report) in self.screenshot_cleanups.1.try_iter().collect::<Vec<_>>() { self.app.screenshot_cleanup_finished(&root, Ok(report)); }
     }
 
     #[cfg(windows)]
@@ -756,6 +761,16 @@ impl eframe::App for Shell {
                             };
                             let _=tx.send((path,result));ctx.request_repaint();
                         });
+                    }
+                },
+                Cmd::ScreenshotCleanup(request)=>{
+                    #[cfg(windows)] {
+                        let (tx,ctx) = (self.screenshot_cleanups.0.clone(),ctx.clone());
+                        let root = request.root.clone();
+                        if let Err(error) = std::thread::Builder::new().name("daozai-screenshot-cleanup".into()).spawn(move || {
+                            let report = daozai::screenshot::cleanup::run(&request);
+                            let _ = tx.send((request.root,report));ctx.request_repaint();
+                        }) { self.app.screenshot_cleanup_finished(&root,Err(format!("无法开始清理：{error}"))); }
                     }
                 },
                 Cmd::ScreenshotChooseFolder=>{

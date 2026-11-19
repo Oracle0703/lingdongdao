@@ -1,7 +1,7 @@
 //! 截图：岛上的「截图」页与截图后自动展开的预览（同一套图库绘制），以及设置窗口里的「截图」分组。
 //!
-//! 版式（逻辑点，面板 419 × 246）：标题行 0–36；主预览 16–403 × 38–168；缩略图条 174–202；
-//! 操作按钮 208–230；底部页码豆由 `nav` 绘制。本页不画左右翻页箭头，左右箭头只用于切换截图。
+//! 版式（逻辑点，面板 419 × 246）：标题行 0–36；主预览 42–377 × 38–168；缩略图条 174–202；
+//! 操作按钮 208–230；预览外侧复用全局圆形翻页箭头，底部页码豆由 `nav` 绘制；图片上的箭头用于切图。
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use crate::model::SCREENSHOT_HOTKEYS;
 use crate::paint::{self, Card, H};
 use crate::screenshot::library::{self, Images, Library, Request, Response};
 use crate::screenshot::store::{self, Entry};
+use crate::screenshot::cleanup::{self, Scope};
 use crate::settings_theme::color;
 use crate::theme::{self, size, W};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText};
@@ -20,7 +21,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, RichText};
 pub(crate) const SETTINGS_TAB: usize = 14;
 /// 截图页与截图预览的面板高度。
 pub(crate) const HEIGHT: f32 = 246.0;
-const MAIN: (f32, f32, f32, f32) = (16.0, 38.0, 387.0, 130.0);
+const MAIN: (f32, f32, f32, f32) = (42.0, 38.0, 335.0, 130.0);
 const THUMB_Y: f32 = 174.0;
 const THUMB: (f32, f32, f32) = (46.0, 28.0, 6.0);
 const ACTION_Y: f32 = 208.0;
@@ -41,7 +42,9 @@ enum DragMode { Undecided, Swipe, Out }
 #[derive(Clone, Copy)]
 struct MainDrag { start: Pos2, dx: f32, mode: DragMode }
 
-/// 截图后自动展开的预览（覆盖层，不改变 `App::page`）。
+enum CleanupDialog { Choices, Confirm { scope: Scope, date: chrono::NaiveDate, request: cleanup::Request } }
+
+/// 截图后自动展开的覆盖层；成功时停留在截图页，失败时保留原页面。
 pub(crate) struct Preview {
     /// 未悬停时到这个时刻收起；鼠标进入后清空，离开时按现有离开缓冲收起。
     pub until: Option<f64>,
@@ -76,17 +79,38 @@ pub(crate) struct Gallery {
     early_copy: Option<(u64, Result<(), String>)>,
     drag: Option<MainDrag>,
     confirm_delete: Option<PathBuf>,
+    cleanup: Option<CleanupDialog>,
+    cleanup_busy: bool,
     swipe_at: f64,
     pub(crate) preview: Option<Preview>,
     pub(crate) failure: Option<Failure>,
 }
 
 impl Gallery {
+    pub(crate) fn dismiss_cleanup(&mut self) { self.cleanup = None; }
+
+    fn invalidate_requests(&mut self) {
+        self.generation += 1;
+        self.scanning = false;
+        self.scanned = false;
+        self.pending.clear();
+        self.boosted = None;
+        if let Some(library) = &self.library { library.clear_decodes(); }
+    }
+
     pub(crate) fn current(&self) -> Option<&Entry> { self.entries.get(self.selected) }
 
     /// 测试用：直接进入删除确认状态。
     #[cfg(test)]
     pub(crate) fn ask_delete(&mut self) { self.confirm_delete = self.current().map(|entry| entry.path.clone()); }
+
+    #[cfg(test)]
+    pub(crate) fn preview_cleanup_dialog(&mut self, scope: Option<Scope>, today: chrono::NaiveDate) {
+        self.cleanup = Some(match scope {
+            Some(scope) => CleanupDialog::Confirm { scope, date: today, request: cleanup::Request::select(self.root.as_ref().unwrap(), &self.entries, scope, today) },
+            None => CleanupDialog::Choices,
+        });
+    }
 
     /// 是否正在扫描（测试用）。
     #[cfg(test)]
@@ -113,16 +137,21 @@ impl Gallery {
         self.library.get_or_insert_with(|| { let ctx = ctx.clone(); Library::start(move || ctx.request_repaint()) })
     }
 
+    fn switch_root(&mut self, root: Option<PathBuf>) {
+        if root == self.root { return; }
+        self.entries.clear();
+        self.selected = 0;
+        self.slots.clear();
+        self.pending.clear();
+        self.scanned = false;
+        self.cleanup = None;
+        self.root = root;
+        self.error = None;
+    }
+
     fn rescan(&mut self, ctx: &egui::Context, root: Option<PathBuf>) {
-        if root != self.root {
-            self.generation += 1;
-            self.entries.clear();
-            self.selected = 0;
-            self.slots.clear();
-            self.pending.clear();
-            self.scanned = false;
-            if let Some(library) = &self.library { library.clear_decodes(); }
-        }
+        self.switch_root(root.clone());
+        self.invalidate_requests();
         self.root = root.clone();
         self.error = None;
         let Some(root) = root else { self.scanning = false; self.scanned = true; return };
@@ -201,6 +230,8 @@ impl Gallery {
         let listed_here = self.root.as_ref().is_some_and(|root| path.parent().and_then(Path::parent) == Some(root.as_path()));
         let Some(key) = path.file_name().and_then(|n| n.to_str()).and_then(store::parse_name) else { return };
         if !listed_here { return; }
+        // 新截图不能被更早发出的目录扫描覆盖。
+        self.invalidate_requests();
         self.entries.retain(|entry| entry.path != path);
         self.entries.insert(0, Entry { path: path.to_path_buf(), key });
         self.selected = 0;
@@ -274,17 +305,12 @@ impl App {
         if root != self.shots.root || !self.shots.scanned && !self.shots.scanning || reentered {
             self.shots.rescan(&ctx, root.clone());
         }
-        // 标题行：截图（由 page_title 绘制）· 计数 · 时间 · 新截图
+        // 标题行只保留截图计数；操作移到缩略图两侧，避开共享时钟与音乐图标。
         if !self.shots.entries.is_empty() {
             let count = format!("{} / {}", self.shots.selected + 1, self.shots.entries.len());
             c.text(52.0, 25.0, &count, size::SMALL, W::Semibold, theme::GRAY, H::Left);
         }
-        let new = c.hit(300.0, 8.0, 70.0, 22.0, "shot-new");
-        let (hover, press) = c.hover_t(&new);
-        c.fill(300.0 + press, 8.0 + press, 70.0 - press * 2.0, 22.0 - press * 2.0, 11.0, paint::mix(theme::BTN, theme::BLUE_DEEP, 0.55 + hover * 0.45));
-        c.text(335.0, 23.0, "新截图", size::SMALL, W::Semibold, theme::WHITE, H::Center);
-        if new.clicked() { cmds.push(Cmd::BeginScreenshot); }
-
+        if self.screenshot_cleanup_ui(c, cmds) { self.screenshot_toolbar(c, cmds); return; }
         if root.is_none() {
             self.empty_state(c, "还没有设置保存位置", "没有 E 盘：请先选择一个保存截图的文件夹", "选择文件夹", Cmd::ScreenshotChooseFolder, cmds);
         } else if self.shots.entries.is_empty() {
@@ -293,12 +319,91 @@ impl App {
             } else if self.shots.scanning || !self.shots.scanned {
                 c.text(209.5, 108.0, "正在读取截图…", size::BODY, W::Regular, theme::GRAY, H::Center);
             } else {
-                let hint = if self.screenshot_hotkey_label.is_empty() { "点右上角「新截图」，或使用托盘「区域截图」".to_string() } else { format!("按 {} 或点右上角「新截图」", self.screenshot_hotkey_label) };
+                let hint = if self.screenshot_hotkey_label.is_empty() { "点「新截图」，或使用托盘「区域截图」".to_string() } else { format!("按 {} 或点「新截图」", self.screenshot_hotkey_label) };
                 self.empty_state(c, "还没有截图", &hint, "开始截图", Cmd::BeginScreenshot, cmds);
             }
         } else {
             self.gallery_body(c, &env.today, cmds);
         }
+        self.screenshot_toolbar(c, cmds);
+    }
+
+    fn screenshot_toolbar(&mut self, c: &Card, cmds: &mut Vec<Cmd>) {
+        for (is_clear, x, label) in [(false, 16.0, "新截图"), (true, 347.0, "清空")] {
+            let enabled = !is_clear || (!self.shots.cleanup_busy && !self.shots.scanning && self.shots.scanned && self.shots.error.is_none() && self.shots.root.is_some() && (!self.shots.entries.is_empty() || self.shots.cleanup.is_some()));
+            let response = c.hit(x, 176.0, 56.0, 26.0, ("shot-toolbar", is_clear));
+            let (hover, press) = if enabled { c.hover_t(&response) } else { (0.0, 0.0) };
+            c.fill(x + press, 176.0 + press, 56.0 - press * 2.0, 26.0 - press * 2.0, 13.0, paint::mix(theme::BTN, theme::BLUE_DEEP, if is_clear { hover * 0.5 } else { 0.55 + hover * 0.45 }));
+            c.text(x + 28.0, 193.0, label, size::SMALL, W::Semibold, if enabled { theme::WHITE } else { theme::DIM }, H::Center);
+            if enabled && response.clicked() {
+                if is_clear {
+                    self.shots.confirm_delete = None;
+                    self.shots.cleanup = if self.shots.cleanup.is_some() { None } else { Some(CleanupDialog::Choices) };
+                } else {
+                    self.shots.dismiss_cleanup();
+                    cmds.push(Cmd::BeginScreenshot);
+                }
+            }
+        }
+    }
+
+    fn screenshot_cleanup_ui(&mut self, c: &Card, cmds: &mut Vec<Cmd>) -> bool {
+        if self.shots.cleanup_busy {
+            c.text(209.5, 104.0, "正在移入回收站…", size::BODY, W::Semibold, theme::WHITE, H::Center);
+            c.text(209.5, 125.0, "可以继续使用其他功能", size::SMALL, W::Regular, theme::GRAY, H::Center);
+            return true;
+        }
+        if self.shots.cleanup.is_none() { return false; }
+        if c.ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) { self.shots.dismiss_cleanup(); return true; }
+        let dialog_height = if matches!(self.shots.cleanup.as_ref(),Some(CleanupDialog::Confirm{..})) { 192.0 } else { 164.0 };
+        let outside = c.ui.ctx().input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten())
+            .map(|p| c.to_local(p)).is_some_and(|p| !Rect::from_min_size(Pos2::new(90.0,38.0),egui::vec2(239.0,dialog_height)).contains(p)
+                && !Rect::from_min_size(Pos2::new(347.0,176.0),egui::vec2(56.0,26.0)).contains(p));
+        if outside { self.shots.dismiss_cleanup(); return true; }
+        c.fill(90.0, 38.0, 239.0, dialog_height, 12.0, theme::CARD);
+        c.text(106.0, 59.0, "清空截图", size::BODY, W::Bold, theme::WHITE, H::Left);
+        let close = c.hit(301.0, 40.0, 24.0, 24.0, "shot-cleanup-close");
+        c.text(313.0, 58.0, "×", 17.0, W::Regular, theme::GRAY, H::Center);
+        if close.clicked() { self.shots.dismiss_cleanup(); return true; }
+        match self.shots.cleanup.as_ref().unwrap() {
+            CleanupDialog::Choices => {
+                let Some(today) = chrono::NaiveDate::parse_from_str(&self.today, "%Y-%m-%d").ok() else {
+                    c.text(209.5, 105.0, "无法确定今天的日期", size::SMALL, W::Regular, theme::GRAY, H::Center); return true;
+                };
+                let mut selected = None;
+                for (index, scope) in Scope::ALL.into_iter().enumerate() {
+                    let count = self.shots.entries.iter().filter(|entry| scope.matches(entry.key, today)).count();
+                    let y = 66.0 + index as f32 * 24.0;
+                    let response = c.hit(100.0, y, 219.0, 23.0, ("shot-cleanup-scope", scope)).on_hover_text(scope.detail());
+                    if response.hovered() && count > 0 { c.fill(100.0, y, 219.0, 23.0, 6.0, theme::BTN_HOVER); }
+                    let ink = if count > 0 { theme::WHITE } else { theme::DIM };
+                    c.text(110.0, y + 16.0, scope.label(), size::SMALL, W::Regular, ink, H::Left);
+                    c.text(309.0, y + 16.0, &format!("{count} 张"), size::SMALL, W::Regular, ink, H::Right);
+                    if count > 0 && response.clicked() { selected = Some(scope); }
+                }
+                if let (Some(scope), Some(root)) = (selected, self.shots.root.as_ref()) {
+                    self.shots.cleanup = Some(CleanupDialog::Confirm { scope, date: today, request: cleanup::Request::select(root, &self.shots.entries, scope, today) });
+                }
+            }
+            CleanupDialog::Confirm { scope, date, request } => {
+                c.text(209.5, 86.0, &format!("{} · {}", scope.label(), date.format("%m-%d")), size::BODY, W::Semibold, theme::WHITE, H::Center);
+                c.text(209.5, 110.0, &format!("将 {} 张截图移入回收站？", request.paths.len()), size::BODY, W::Regular, theme::WHITE, H::Center);
+                c.text(209.5, 131.0, scope.detail(), size::TINY, W::Regular, theme::GRAY, H::Center);
+                // 确认按钮在快捷选项区域之外，双击选项不会顺手确认清理。
+                let cancel = c.hit(116.0, 194.0, 70.0, 26.0, "shot-cleanup-cancel");
+                let confirm = c.hit(196.0, 194.0, 106.0, 26.0, "shot-cleanup-confirm");
+                c.fill(116.0, 194.0, 70.0, 26.0, 13.0, theme::BTN);
+                c.fill(196.0, 194.0, 106.0, 26.0, 13.0, paint::mix(theme::BTN, theme::RED_TOP, 0.45));
+                c.text(151.0, 213.0, "取消", size::SMALL, W::Semibold, theme::WHITE, H::Center);
+                c.text(249.0, 213.0, "移入回收站", size::SMALL, W::Semibold, theme::WHITE, H::Center);
+                if confirm.clicked() {
+                    cmds.push(Cmd::ScreenshotCleanup(request.clone()));
+                    self.shots.cleanup_busy = true;
+                    self.shots.cleanup = None;
+                } else if cancel.clicked() { self.shots.cleanup = None; }
+            }
+        }
+        true
     }
 
     fn empty_state(&mut self, c: &Card, title: &str, hint: &str, action: &str, cmd: Cmd, cmds: &mut Vec<Cmd>) {
@@ -356,13 +461,13 @@ impl App {
             }
             Some(Slot::Failed(error)) => {
                 c.text(209.5, 100.0, "无法显示这张截图", size::BODY, W::Semibold, theme::GRAY, H::Center);
-                c.text(209.5, 118.0, &c.fit(error, size::TINY, W::Regular, 340.0), size::TINY, W::Regular, theme::DIM, H::Center);
+                c.text(209.5, 118.0, &c.fit(error, size::TINY, W::Regular, MAIN.2 - 16.0), size::TINY, W::Regular, theme::DIM, H::Center);
             }
             None => { c.text(209.5, 108.0, "正在加载…", size::SMALL, W::Regular, theme::DIM, H::Center); }
         }
         // 左右箭头只在悬停预览区时出现，到头不显示。
         let hovering = main.hovered() || main.dragged();
-        for (dir, x) in [(-1isize, 34.0), (1, 385.0)] {
+        for (dir, x) in [(-1isize, MAIN.0 + 18.0), (1, MAIN.0 + MAIN.2 - 18.0)] {
             let available = if dir < 0 { self.shots.selected > 0 } else { self.shots.selected + 1 < self.shots.entries.len() };
             let arrow = c.hit(x - 13.0, 90.0, 26.0, 26.0, ("shot-arrow", dir));
             let show = ctx.animate_bool_with_time(arrow.id.with("show"), available && (hovering || arrow.hovered()), 0.12);
@@ -395,8 +500,8 @@ impl App {
         let entry = self.shots.current().cloned().unwrap_or(entry);
         if self.shots.confirm_delete.as_ref() == Some(&entry.path) {
             c.text(70.0, ACTION_Y + 15.0, "将此截图移入回收站？", size::SMALL, W::Semibold, theme::WHITE, H::Left);
-            if button(c, 222.0, 60.0, "取消", "cancel-delete", false, true).clicked() { self.shots.confirm_delete = None; }
-            if button(c, 290.0, 90.0, "移入回收站", "confirm-delete", true, true).clicked() {
+            if button(c, 196.0, 60.0, "取消", "cancel-delete", false, true).clicked() { self.shots.confirm_delete = None; }
+            if button(c, 264.0, 84.0, "移入回收站", "confirm-delete", true, true).clicked() {
                 self.shots.confirm_delete = None;
                 cmds.push(Cmd::ScreenshotDelete(entry.path.clone()));
             }
@@ -412,6 +517,7 @@ impl App {
     /// 方向键、滚轮、触控板横滑在截图页内切换截图，返回是否已处理（处理了就不翻页）。
     /// `cursor` 为面板局部坐标；标题行（y < 36）里的滚轮仍用来翻页。
     pub(crate) fn screenshot_input(&mut self, cursor: Option<Pos2>, wheel_y: f32, wheel_x: f32, left: bool, right: bool) -> bool {
+        if self.shots.cleanup.is_some() || self.shots.cleanup_busy { return true; }
         if left || right { self.shots.step(if right { 1 } else { -1 }); return true; }
         let Some(cursor) = cursor.filter(|p| p.y >= 36.0) else { return false };
         let _ = cursor;
@@ -433,7 +539,7 @@ impl App {
     pub fn screenshot_saved(&mut self, ctx: &egui::Context, path: &Path, images: Arc<Images>, seq: Option<u64>) {
         // 图库列的是别的目录（例如保存失败后另选了目录）：改列这张截图所在的目录，预览才显示它。
         let saved_root = path.parent().and_then(Path::parent).map(Path::to_path_buf);
-        if saved_root.is_some() && saved_root != self.shots.root { self.shots.rescan(ctx, saved_root); }
+        if saved_root.is_some() && saved_root != self.shots.root { self.shots.switch_root(saved_root); }
         self.shots.add_saved(ctx, path, &images);
         self.start_screenshot_preview(seq);
     }
@@ -456,8 +562,29 @@ impl App {
     /// 删除结果：成功从列表移除，相邻的一张被选中。
     pub fn screenshot_deleted(&mut self, path: &Path, result: Result<bool, String>) {
         match result {
-            Ok(true) => { self.shots.forget(path); self.say("已移入回收站"); }
+            Ok(true) => { self.shots.invalidate_requests(); self.shots.forget(path); self.say("已移入回收站"); }
             Ok(false) => self.say("已保留这张截图"),
+            Err(error) => self.say(error),
+        }
+    }
+
+    pub fn screenshot_cleanup_finished(&mut self, root: &Path, result: Result<cleanup::Report, String>) {
+        self.shots.cleanup_busy = false;
+        match result {
+            Ok(report) => {
+                if self.shots.root.as_deref() == Some(root) {
+                    let current = self.shots.current().map(|entry| entry.path.clone());
+                    let removed: HashSet<_> = report.removed.iter().collect();
+                    self.shots.invalidate_requests();
+                    self.shots.entries.retain(|entry| !removed.contains(&entry.path));
+                    self.shots.slots.retain(|path, _| !removed.contains(path));
+                    self.shots.selected = current.and_then(|path| self.shots.entries.iter().position(|entry| entry.path == path))
+                        .unwrap_or(self.shots.selected.min(self.shots.entries.len().saturating_sub(1)));
+                    self.shots.confirm_delete = None;
+                    if self.shots.entries.is_empty() && self.shots.failure.is_none() { self.end_screenshot_preview(false); }
+                }
+                self.say(report.message());
+            }
             Err(error) => self.say(error),
         }
     }
@@ -503,7 +630,7 @@ impl App {
             let until = preview.until;
             self.draw_failure(c, cmds);
             if let Some(until) = until {
-                c.text(368.0, 24.0, &format!("{} 秒后收起", (until - self.t).ceil().max(0.0) as u32), size::TINY, W::Regular, theme::DIM, H::Right);
+                c.text(209.5, 242.0, &format!("{} 秒后收起", (until - self.t).ceil().max(0.0) as u32), size::TINY, W::Regular, theme::DIM, H::Center);
             }
             let close = c.hit(380.0, 4.0, 28.0, 28.0, "shot-failure-close");
             c.text(394.0, 23.0, "×", 18.0, W::Regular, if close.hovered() { theme::WHITE } else { theme::GRAY }, H::Center);
@@ -511,18 +638,24 @@ impl App {
             return true;
         }
         let (until, copy, seq) = (preview.until, preview.copy.clone(), preview.seq);
+        let root = store::resolve_root(&self.settings.screenshot_dir);
+        if root != self.shots.root || !self.shots.scanned && !self.shots.scanning {
+            self.shots.rescan(c.ui.ctx(), root);
+        }
         c.text(18.0, 25.0, "截图已保存", size::TITLE, W::Bold, theme::WHITE, H::Left);
         if let Some(until) = until {
-            c.text(368.0, 24.0, &format!("{} 秒后收起", (until - self.t).ceil().max(0.0) as u32), size::TINY, W::Regular, theme::DIM, H::Right);
+            c.text(209.5, 242.0, &format!("{} 秒后收起", (until - self.t).ceil().max(0.0) as u32), size::TINY, W::Regular, theme::DIM, H::Center);
         }
         let close = c.hit(380.0, 4.0, 28.0, 28.0, "shot-preview-close");
         c.text(394.0, 23.0, "×", 18.0, W::Regular, if close.hovered() { theme::WHITE } else { theme::GRAY }, H::Center);
-        if self.shots.entries.is_empty() {
-            c.text(209.5, 108.0, "正在加载…", size::SMALL, W::Regular, theme::DIM, H::Center);
-        } else {
+        let cleanup_open = self.screenshot_cleanup_ui(c, cmds);
+        if !cleanup_open && self.shots.entries.is_empty() {
+            let empty_hint = if self.shots.scanning { "正在加载…" } else { "还没有截图" };
+            c.text(209.5, 108.0, empty_hint, size::SMALL, W::Regular, theme::DIM, H::Center);
+        } else if !cleanup_open {
             self.gallery_body(c, &self.today.clone(), cmds);
         }
-        if seq.is_some() {
+        if seq.is_some() && !cleanup_open {
             let (status, ink) = match &copy {
                 None => ("正在复制…", theme::GRAY),
                 Some(Ok(())) => ("已复制到剪贴板", theme::GREEN),
@@ -534,6 +667,8 @@ impl App {
             c.text(sx + sw / 2.0, sy + 13.0, status, size::TINY, W::Semibold, ink, H::Center);
         }
         if close.clicked() { self.end_screenshot_preview(true); }
+        self.screenshot_toolbar(c, cmds);
+        self.page_arrows(c);
         true
     }
 
@@ -605,6 +740,28 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_scans_cannot_undo_saves_or_cleanup() {
+        let root=std::env::temp_dir().join(format!("daozai-scan-mutations-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx=egui::Context::default();
+        let (tx,rx)=std::sync::mpsc::channel();
+        let mut gallery=Gallery::default();
+        gallery.library=Some(Library::start(move||{let _=tx.send(());}));
+        gallery.rescan(&ctx,Some(root.clone()));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let pixels=[10,20,30,255];
+        let path=store::save_png(&pixels,1,1,&root,chrono::Local::now().naive_local()).unwrap();
+        gallery.add_saved(&ctx,&path,&library::images(1,1,&pixels));
+        gallery.poll(&ctx);
+        assert_eq!(gallery.entries.len(),1,"旧空列表不能覆盖新截图");
+        gallery.rescan(&ctx,Some(root));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        gallery.invalidate_requests();gallery.forget(&path);gallery.poll(&ctx);
+        assert!(gallery.entries.is_empty(),"删除前的扫描结果不能把已清理的图加回来");
+    }
 
     #[test]
     fn times_read_as_today_or_date() {

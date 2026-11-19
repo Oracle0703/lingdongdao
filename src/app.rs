@@ -219,6 +219,8 @@ pub enum Cmd {
     ScreenshotCopy(PathBuf),
     /// 把这张截图移入回收站（已在岛上确认）。
     ScreenshotDelete(PathBuf),
+    /// 按用户确认时固定的范围批量移入回收站。
+    ScreenshotCleanup(crate::screenshot::cleanup::Request),
     /// 保存失败后：按当前设置的目录重试 / 复制未保存的截图 / 放弃。
     ScreenshotRetrySave,
     ScreenshotCopyFailed,
@@ -1444,15 +1446,15 @@ impl App {
         }
     }
 
+    fn adjacent_page(&self, next: bool) -> Option<usize> {
+        let position = self.settings.page_order.iter().position(|page| *page == self.page)?;
+        (1..PAGE_COUNT)
+            .map(|offset| self.settings.page_order[(position + if next { offset } else { PAGE_COUNT - offset }) % PAGE_COUNT])
+            .find(|page| self.settings.visible_pages[*page])
+    }
+
     fn navigate_page(&mut self,next:bool) {
-        let position=self.settings.page_order.iter().position(|page|*page==self.page).unwrap();
-        for offset in 1..=PAGE_NAMES.len() {
-            let page=self.settings.page_order[(position+if next {offset}else{PAGE_NAMES.len()-offset})%PAGE_NAMES.len()];
-            if self.settings.visible_pages[page] {
-                self.go(page,if next {1.0}else{-1.0});
-                break;
-            }
-        }
+        if let Some(page) = self.adjacent_page(next) { self.go(page, if next { 1.0 } else { -1.0 }); }
     }
 
     pub fn is_editing(&self) -> bool {
@@ -1481,6 +1483,7 @@ impl App {
             self.say("请先完成当前拖放或任务对话框，再开始截图");
             return false;
         }
+        self.shots.dismiss_cleanup();
         self.screenshot_capturing=true;
         self.open=false;
         self.hover_since=None;
@@ -1524,6 +1527,7 @@ impl App {
     pub(crate) fn go(&mut self, page: usize, dir: f32) {
         self.end_mail_preview(false);
         if page == self.page || !self.settings.visible_pages[page] { return; }
+        self.shots.dismiss_cleanup();
         self.subpage=None;
         // 连点：上一段过渡还没结束时，以当前页为起点重新开始，位移速度保留。
         self.page_from = self.page;
@@ -2513,6 +2517,7 @@ impl App {
                     self.h.target = bh;
                     self.cancel_edit();
                     self.confirm_clear = None;
+                    self.shots.dismiss_cleanup();
                 }
             } else {
                 self.w.tune(CLOSE.0, CLOSE.1);
@@ -2773,18 +2778,7 @@ impl App {
     fn nav(&mut self, c: &Card) {
         let pages: Vec<_>=self.settings.page_order.iter().copied().filter(|page|self.settings.visible_pages[*page]).collect();
         if pages.len()<2 { return; }
-        // [二开] 截图页的左右箭头用来切换截图，不画翻页箭头；用页码豆或标题行滚轮翻页。
-        if self.page != SCREENSHOT_PAGE {
-            let arrow_y=if self.page==6{88.0}else{68.0};
-            let l = c.hit(8.0, arrow_y-13.0, 26.0, 26.0, "nav-l");
-            let r = c.hit(385.0, arrow_y-13.0, 26.0, 26.0, "nav-r");
-            let (lh, lp) = c.hover_t(&l);
-            let (rh, rp) = c.hover_t(&r);
-            paint::chevron(c, 21.0, arrow_y, -1.0, lh, lp);
-            paint::chevron(c, 398.0, arrow_y, 1.0, rh, rp);
-            if l.clicked() { self.navigate_page(false); }
-            if r.clicked() { self.navigate_page(true); }
-        }
+        self.page_arrows(c);
         // 页码豆：宽度由弹簧驱动，整行实时居中；当前页是白色长条
         let gap = 4.0;
         let dot_y=self.expanded_height()-7.2;
@@ -2810,6 +2804,28 @@ impl App {
             let position=|page|self.settings.page_order.iter().position(|p|*p==page).unwrap();
             let dir = if position(i) > position(self.page) { 1.0 } else { -1.0 };
             self.go(i, dir);
+        }
+    }
+
+    /// 所有功能页及截图成功预览共用的左右圆形翻页箭头。
+    pub(crate) fn page_arrows(&mut self, c: &Card) {
+        let screenshot = self.page == SCREENSHOT_PAGE || self.shots.preview.is_some();
+        let y = if !screenshot && self.page == 6 { 88.0 } else { 68.0 };
+        let mut target = None;
+        for (next, x, id) in [(false, 21.0, "nav-l"), (true, 398.0, "nav-r")] {
+            let Some(page) = self.adjacent_page(next) else { continue };
+            let mut response = c.hit(x - 13.0, y - 13.0, 26.0, 26.0, id);
+            if screenshot {
+                let direction = if next { "下" } else { "上" };
+                response = response.on_hover_text(format!("{direction}一个功能页：{}", PAGE_NAMES[page]));
+            }
+            let (hover, press) = c.hover_t(&response);
+            paint::chevron(c, x, y, if next { 1.0 } else { -1.0 }, hover, press);
+            if response.clicked() { target = Some((page, next)); }
+        }
+        if let Some((page, next)) = target {
+            if screenshot { self.end_screenshot_preview(false); }
+            self.go(page, if next { 1.0 } else { -1.0 });
         }
     }
 

@@ -49,6 +49,193 @@ fn text_shown(h: &H, needle: &str) -> bool {
     h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(needle) && t.opacity_factor > 0.9))
 }
 
+fn cleanup_fixture() -> (H, std::path::PathBuf) {
+    let mut h = H::new();
+    h.today = "2026-11-09".into();
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
+    let root = library_with(&mut h, &[]);
+    for age in [-1, 0, 1, 2, 3, 6, 7, 8] {
+        let at = (today - chrono::Duration::days(age)).and_hms_opt(10, 30, 0).unwrap();
+        store::save_png(&shot(32, 20, 0), 32, 20, &root, at).unwrap();
+    }
+    open_page(&mut h);
+    settle(&mut h, |h| h.app.shots.entries.len() == 8 && !h.app.shots.is_scanning());
+    h.frame(vec![]);
+    (h, root)
+}
+
+#[test]
+fn cleanup_choices_show_counts_and_only_confirmed_snapshot_emits_a_command() {
+    use crate::screenshot::cleanup::Scope;
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut h, root) = cleanup_fixture();
+    for (scope, count) in Scope::ALL.into_iter().zip([8, 4, 2, 1, 3]) {
+        h.cmds.clear();
+        h.click_text("清空");h.frame(vec![]);
+        for choice in Scope::ALL { assert!(text_shown(&h, choice.label())); }
+        h.click_text(scope.label());h.frame(vec![]);
+        assert!(text_shown(&h, &format!("将 {count} 张截图移入回收站？")));
+        h.click(H::local(249.0,174.0)); // 再次点击最后一个快捷选项所在的位置不能确认清理。
+        assert!(!h.cmds.iter().any(|cmd| matches!(cmd, Cmd::ScreenshotCleanup(_))));
+        h.click_text("取消");h.frame(vec![]);
+        assert!(!h.cmds.iter().any(|cmd| matches!(cmd, Cmd::ScreenshotCleanup(_))));
+    }
+    h.click_text("清空");h.frame(vec![]);h.click_text("今天的");h.frame(vec![]);
+    // 确认界面出现后新增截图，不扩充已经展示给用户的清理范围。
+    let at = chrono::NaiveDate::from_ymd_opt(2026, 11, 9).unwrap().and_hms_opt(12, 0, 0).unwrap();
+    let new = store::save_png(&shot(32, 20, 1), 32, 20, &root, at).unwrap();
+    h.app.shots.entries.push(store::Entry { path: new.clone(), key: store::parse_name(new.file_name().unwrap().to_str().unwrap()).unwrap() });
+    h.click_text("移入回收站");h.frame(vec![]);
+    h.click(H::local(249.0, 207.0));
+    let requests: Vec<_> = h.cmds.iter().filter_map(|cmd| if let Cmd::ScreenshotCleanup(request)=cmd {Some(request)} else {None}).collect();
+    assert_eq!(requests.len(),1,"处理中不接受重复确认");
+    assert_eq!(requests[0].root,root);
+    assert_eq!(requests[0].paths.len(),1);
+    assert!(!requests[0].paths.contains(&new));
+    assert!(new.exists(),"界面测试不删除实际截图");
+}
+
+#[test]
+fn cleanup_cancel_escape_directory_change_and_partial_results_keep_other_images() {
+    use crate::screenshot::cleanup::Report;
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut h, root) = cleanup_fixture();
+    h.click_text("清空");h.frame(vec![]);
+    h.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    h.frame(vec![]);assert!(!text_shown(&h,"清空截图"));
+    h.click_text("清空");h.frame(vec![]);h.click(H::local(50.0,80.0));h.frame(vec![]);
+    assert!(!text_shown(&h,"清空截图"),"点击弹层外部关闭且不执行清理");
+    h.click_text("清空");h.frame(vec![]);h.click_text("所有");h.frame(vec![]);
+    let other = crate::model::config_dir().join("other-shots");
+    h.app.settings.screenshot_dir = other.display().to_string();h.frame(vec![]);
+    assert!(!text_shown(&h,"将 8 张截图移入回收站？"));
+    assert!(!h.cmds.iter().any(|cmd|matches!(cmd,Cmd::ScreenshotCleanup(_))));
+    h.app.settings.screenshot_dir=root.display().to_string();h.frame(vec![]);
+    settle(&mut h,|h|h.app.shots.entries.len()==8&&!h.app.shots.is_scanning());
+    let removed=h.app.shots.entries[0].path.clone();
+    let kept=h.app.shots.entries[1].path.clone();
+    std::fs::remove_file(&removed).unwrap(); // 仅移除本测试自动生成的临时文件，模拟后台成功。
+    h.app.screenshot_cleanup_finished(&root,Ok(Report{total:2,removed:vec![removed.clone()],failed:1,first_error:Some("模拟拒绝".into()),cancelled:false}));
+    assert!(!h.app.shots.entries.iter().any(|entry|entry.path==removed));
+    assert!(h.app.shots.entries.iter().any(|entry|entry.path==kept));
+    h.frame(vec![]);settle(&mut h,|h|!h.app.shots.is_scanning());
+    assert_eq!(h.app.shots.entries.len(),7);
+    assert!(kept.exists());
+}
+
+#[test]
+fn screenshot_toolbar_does_not_overlap_playing_music_header_or_thumbnails() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut h, _) = cleanup_fixture();
+    h.media = crate::smtc::NowPlaying { source:"cloudmusic.exe".into(),title:"测试音乐".into(),playing:true,playback_type:crate::smtc::MediaKind::Music,..Default::default() };
+    h.hover(H::local(209.5,100.0),0.5);
+    assert!(h.app.media.is_music());
+    let rect = |clear| h.ctx.read_response(egui::Id::new(("card",true,("shot-toolbar",clear)))).unwrap().rect;
+    let (new,clear)=(rect(false),rect(true));
+    assert!(new.top()>H::local(0.0,36.0).y && clear.top()>H::local(0.0,36.0).y);
+    assert!(new.right()<H::local(83.5,0.0).x && clear.left()>H::local(335.5,0.0).x);
+    let main = h.ctx.read_response(egui::Id::new(("card-drag",true,"shot-main"))).unwrap().rect;
+    for id in ["nav-l", "nav-r"] {
+        let nav = h.ctx.read_response(egui::Id::new(("card",true,id))).unwrap().rect;
+        assert!(!main.intersects(nav), "功能翻页箭头不能覆盖图片或拦截图片拖动");
+    }
+    for dir in [-1isize, 1] {
+        let arrow = h.ctx.read_response(egui::Id::new(("card",true,("shot-arrow",dir)))).unwrap().rect;
+        assert!(main.contains_rect(arrow), "切图箭头应位于图片区域内");
+    }
+    h.cmds.clear();h.click_text("新截图");
+    assert!(h.cmds.contains(&Cmd::BeginScreenshot));
+}
+
+#[test]
+fn screenshot_page_arrows_follow_visible_page_order_with_or_without_images() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for shots in [vec![], vec![(320, 200), (320, 200)]] {
+        let mut h = H::new();
+        library_with(&mut h, &shots);
+        h.app.settings.page_order = [0, 1, 2, 9, 8, 11, 3, 4, 5, 6, 7, 10];
+        open_page(&mut h);
+        settle(&mut h, |h| h.app.shots.entries.len() == shots.len() && !h.app.shots.is_scanning());
+        h.frame(vec![]);
+        let selected = h.app.shots.selected;
+        h.click(H::local(383.0, 219.0));
+        assert_eq!(h.app.page(), SCREENSHOT_PAGE, "底部原功能按钮已移除");
+        if shots.is_empty() {
+            h.click_text("清空"); h.frame(vec![]);
+            assert!(!text_shown(&h, "清空截图"), "空图库不打开清空弹层");
+        }
+        h.click(H::local(398.0, 68.0));
+        assert_eq!(h.app.page(), crate::app::SYSTEM_PAGE, "右箭头切功能页并跳过隐藏的工资页");
+        assert_eq!(h.app.shots.selected, selected, "切功能页不切截图");
+        h.hover(H::local(398.0, 68.0), 0.6);
+        assert!(h.app.open, "光标仍在翻页箭头处时保持展开");
+        open_page(&mut h);
+        h.click(H::local(21.0, 68.0));
+        assert_eq!(h.app.page(), 2, "左箭头遵循自定义页面顺序");
+        assert_eq!(h.app.shots.selected, selected);
+    }
+}
+
+#[test]
+fn screenshot_preview_page_arrow_dismisses_preview_and_keeps_the_selected_tab() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    library_with(&mut h, &[(320, 200)]);
+    open_page(&mut h);
+    settle(&mut h, |h| h.app.shots.entries.len() == 1 && h.app.shots.loaded() == 1);
+    let path = h.app.shots.entries[0].path.clone();
+    let ctx = h.ctx.clone();
+    h.app.screenshot_saved(&ctx, &path, std::sync::Arc::new(crate::screenshot::library::images(320, 200, &shot(320, 200, 0))), Some(1));
+    h.hover(H::local(209.5, 100.0), 0.5);
+    settle(&mut h, |h| !h.app.shots.is_scanning());
+    h.click_text("清空");h.frame(vec![]);
+    assert!(text_shown(&h,"清空截图"),"成功预览也提供清理入口");
+    h.click(H::local(398.0, 68.0));
+    assert!(!h.app.screenshot_preview_active(), "功能翻页应结束截图预览");
+    assert_eq!(h.app.page(), crate::app::HOURGLASS_PAGE);
+    h.hover(Pos2::new(WIN_W / 2.0, 260.0), 0.6);
+    assert!(!h.app.open, "离开面板后按正常延迟收起，不再滞留 4 秒");
+    h.hover(Pos2::new(WIN_W / 2.0, 12.0), 0.8);
+    assert!(h.app.open);
+    assert_eq!(h.app.page(), crate::app::HOURGLASS_PAGE, "重新展开保留用户主动切换的功能页");
+}
+
+#[test]
+fn cleanup_dialog_closes_on_collapse_and_preview_dir_change_and_keeps_failure_preview() {
+    use crate::screenshot::cleanup::Report;
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut h, root) = cleanup_fixture();
+    // 移开鼠标收起岛后，再次展开不应残留之前的确认弹层。
+    h.click_text("清空"); h.frame(vec![]); h.click_text("所有"); h.frame(vec![]);
+    assert!(text_shown(&h, "将 8 张截图移入回收站？"));
+    h.hover(Pos2::new(WIN_W / 2.0, 320.0), 4.5);
+    assert!(!h.app.open);
+    h.hover(Pos2::new(WIN_W / 2.0, 12.0), 0.8);
+    assert!(h.app.open && !text_shown(&h, "清空截图"), "岛收起应关闭未确认的清理弹层");
+
+    // 成功预览中切换目录应同步关闭清理弹层。
+    let path = h.app.shots.entries[0].path.clone();
+    let ctx = h.ctx.clone();
+    h.app.screenshot_saved(&ctx, &path, std::sync::Arc::new(crate::screenshot::library::images(320, 200, &shot(320, 200, 0))), Some(1));
+    h.hover(H::local(209.5, 100.0), 0.5);
+    settle(&mut h, |h| !h.app.shots.is_scanning());
+    h.click_text("清空"); h.frame(vec![]);
+    assert!(text_shown(&h, "清空截图"));
+    h.app.settings.screenshot_dir = crate::model::config_dir().join("other-preview-shots").display().to_string();
+    h.frame(vec![]);
+    assert!(!text_shown(&h, "清空截图"), "预览中切换目录应关闭清理弹层");
+
+    // 清理完成变空时，不能误关正在显示的保存失败预览。
+    h.app.settings.screenshot_dir = root.display().to_string();
+    h.frame(vec![]);
+    settle(&mut h, |h| h.app.shots.entries.len() == 8 && !h.app.shots.is_scanning());
+    let removed: Vec<_> = h.app.shots.entries.iter().map(|entry| entry.path.clone()).collect();
+    h.app.screenshot_save_failed(&ctx, "保存失败".into(), std::sync::Arc::new(crate::screenshot::library::images(320, 200, &shot(320, 200, 1))), 1);
+    h.app.screenshot_cleanup_finished(&root, Ok(Report { total: removed.len(), removed, failed: 0, first_error: None, cancelled: false }));
+    h.frame(vec![]);
+    assert!(h.app.screenshot_preview_active() && text_shown(&h, "截图未能保存"), "清理清空图库时不关闭保存失败预览");
+}
+
 #[test]
 fn page_lists_the_folder_newest_first_and_switches_with_arrows_keys_wheel_and_thumbnails() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -61,7 +248,7 @@ fn page_lists_the_folder_newest_first_and_switches_with_arrows_keys_wheel_and_th
     assert_eq!(names, ["截图_20261108_090200_000.png", "截图_20261108_090100_000.png", "截图_20261108_090000_000.png"]);
     assert!(text_shown(&h, "1 / 3"));
     // 右箭头（悬停预览区时出现）
-    h.click(H::local(385.0, 103.0));
+    h.click(H::local(359.0, 103.0));
     assert_eq!(h.app.shots.selected, 1);
     // 方向键在截图页切图，不翻页
     h.frame(vec![egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
@@ -109,12 +296,13 @@ fn actions_emit_open_copy_reveal_and_delete_only_after_confirmation() {
 }
 
 #[test]
-fn saved_screenshot_expands_for_eight_seconds_without_changing_the_page() {
+fn saved_screenshot_reopens_the_gallery_after_each_preview_close() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = H::new();
     let root = library_with(&mut h, &[(800, 450)]);
     h.app.settings.notifications = false;
-    h.app.page = crate::app::SALARY_PAGE;
+    h.app.page = 1;
+    h.app.subpage = Some(1);
     h.frame(vec![]);
     let time = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).unwrap().and_hms_milli_opt(10, 0, 0, 0).unwrap();
     let rgba = shot(1000, 600, 3);
@@ -128,21 +316,37 @@ fn saved_screenshot_expands_for_eight_seconds_without_changing_the_page() {
     h.app.screenshot_copied(Ok(()), Some(1));
     h.frame(vec![]);
     assert!(text_shown(&h, "已复制到剪贴板"));
-    assert_eq!(h.app.page(), crate::app::SALARY_PAGE, "预览不改变原页面");
+    assert_eq!(h.app.page(), SCREENSHOT_PAGE, "成功截图后停留在截图页");
+    assert!(h.app.subpage.is_none(), "离开原页面的快捷设置");
     settle(&mut h, |h| h.app.shots.entries.len() == 2);
     assert_eq!(h.app.shots.entries[0].path, path, "新截图排在最前并选中");
     for _ in 0..(8 * 60) { h.frame(vec![]); }
     assert!(!h.app.screenshot_preview_active(), "不悬停 8 秒后收起");
     for _ in 0..30 { h.frame(vec![]); }
     assert!(!h.app.open);
+    h.hover(Pos2::new(WIN_W / 2.0, 12.0), 0.8);
+    assert!(h.app.open && text_shown(&h, "截图"), "超时收起后再次展开图库");
+    assert_eq!(h.app.shots.entries[h.app.shots.selected].path, path);
 
     // 悬停后保持展开，离开后收起
-    h.app.screenshot_saved(&ctx, &path, images, Some(2));
+    h.app.screenshot_saved(&ctx, &path, images.clone(), Some(2));
     h.hover(H::local(209.5, 100.0), 10.0);
     assert!(h.app.screenshot_preview_active(), "鼠标在岛上时不收起");
     h.hover(Pos2::new(WIN_W / 2.0, 260.0), 0.5);
     assert!(!h.app.screenshot_preview_active(), "离开后收起");
-    assert_eq!(h.app.page(), crate::app::SALARY_PAGE);
+    h.hover(Pos2::new(WIN_W / 2.0, 12.0), 0.8);
+    assert_eq!(h.app.page(), SCREENSHOT_PAGE);
+    assert!(h.app.open && text_shown(&h, "截图"), "移开收起后再次展开图库");
+
+    // 主动关闭预览也保留截图页。
+    h.app.screenshot_saved(&ctx, &path, images, Some(3));
+    h.hover(H::local(209.5, 100.0), 0.5);
+    h.click(H::local(394.0, 18.0));
+    assert!(!h.app.screenshot_preview_active());
+    h.hover(Pos2::new(WIN_W / 2.0, 260.0), 0.5);
+    h.hover(Pos2::new(WIN_W / 2.0, 12.0), 0.8);
+    assert!(h.app.open && text_shown(&h, "截图"));
+    assert_eq!(h.app.shots.entries[h.app.shots.selected].path, path);
 }
 
 #[test]
@@ -150,13 +354,17 @@ fn editing_a_draft_gets_a_toast_instead_of_the_preview() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = H::new();
     let root = library_with(&mut h, &[]);
+    h.app.page = 4;
     h.app.adding = true;
+    h.app.buf = "未完成的待办".into();
     let time = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).unwrap().and_hms_milli_opt(11, 0, 0, 0).unwrap();
     let rgba = shot(300, 200, 1);
     let path = store::save_png(&rgba, 300, 200, &root, time).unwrap();
     let ctx = h.ctx.clone();
     h.app.screenshot_saved(&ctx, &path, std::sync::Arc::new(crate::screenshot::library::images(300, 200, &rgba)), Some(1));
     assert!(!h.app.screenshot_preview_active() && h.app.adding, "草稿保留，不弹预览");
+    assert_eq!(h.app.page(), 4, "编辑过程中不强制换页");
+    assert_eq!(h.app.buf, "未完成的待办");
 }
 
 #[test]
@@ -171,6 +379,7 @@ fn save_failure_keeps_the_image_and_offers_retry_folder_copy_and_discard() {
     h.app.screenshot_save_failed(&ctx, "无法创建截图目录 E:/截图：系统找不到指定的路径。".into(), std::sync::Arc::new(crate::screenshot::library::images(800, 450, &rgba)), 1);
     for _ in 0..30 { h.frame(vec![]); }
     assert!(h.app.open && text_shown(&h, "截图未能保存") && text_shown(&h, "系统找不到指定的路径"));
+    assert_eq!(h.app.page(), 0, "保存失败不改变停留页");
     for (label, cmd) in [("重试", Cmd::ScreenshotRetrySave), ("另选目录", Cmd::ScreenshotChooseFolder), ("复制图片", Cmd::ScreenshotCopyFailed), ("放弃", Cmd::ScreenshotDiscardFailed)] {
         h.click_text(label);
         assert!(h.cmds.contains(&cmd), "{label}");
@@ -182,6 +391,7 @@ fn save_failure_keeps_the_image_and_offers_retry_folder_copy_and_discard() {
     assert!(!h.app.screenshot_preview_active(), "放弃后收起");
     h.app.show_screenshot_failure();
     assert!(!h.app.screenshot_preview_active(), "没有待处理的失败时不展开");
+    assert_eq!(h.app.page(), 0);
 }
 
 #[test]
@@ -272,7 +482,7 @@ fn screenshot_layout_gallery() {
     // 每一帧都把纹理变化交给光栅器，包括等待解码的帧，否则先前上传的截图纹理会缺失。
     fn step(h: &mut H, raster: &mut crate::preview_raster::Raster, ppp: f32, cursor: Option<(f32, f32)>) -> egui::FullOutput {
         h.t += 1.0 / 60.0;
-        let env = Env { t: h.t, clock: "12:00:05".into(), today: "2026-11-08".into(), date: "11月8日 周日".into(),
+        let env = Env { t: h.t, clock: "12:00:05".into(), today: "2026-11-08".into(), date: "11月8日 周日".into(), media: h.media.clone(),
             cursor: Some(cursor.map_or(Pos2::new(WIN_W / 2.0, 12.0), |(x, y)| H::local(x, y))), ..Default::default() };
         let events = cursor.map(|(x, y)| vec![egui::Event::PointerMoved(H::local(x, y))]).unwrap_or_default();
         let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(crate::app::CANVAS_W, WIN_H))), time: Some(h.t), events,
@@ -283,20 +493,26 @@ fn screenshot_layout_gallery() {
         out
     }
     // (名称, 截图尺寸列表, 选中序号, 光标位置, 操作)
-    let cases: [(&str, Vec<(u32, u32)>, usize, Option<(f32, f32)>, &str); 8] = [
+    let cases: [(&str, Vec<(u32, u32)>, usize, Option<(f32, f32)>, &str); 12] = [
         ("page-landscape", vec![(1600, 900), (1920, 1080), (900, 1400), (2400, 600), (1280, 800)], 1, Some((209.5, 100.0)), ""),
         ("page-portrait", vec![(1600, 900), (900, 1400), (1280, 800)], 1, None, ""),
         ("page-wide-strip", vec![(3000, 400), (1600, 900)], 0, None, ""),
         ("page-confirm-delete", vec![(1600, 900), (1280, 800)], 0, None, "delete"),
         ("page-empty", vec![], 0, None, ""),
+        ("page-glass", vec![(1600, 900), (1280, 800)], 0, None, "glass"),
+        ("cleanup-menu", vec![(1600, 900), (1280, 800)], 0, None, "cleanup"),
+        ("cleanup-confirm", vec![(1600, 900), (1280, 800)], 0, None, "cleanup-confirm"),
         ("preview-saved", vec![(1600, 900), (1280, 800)], 0, None, "preview-ok"),
         ("preview-copying", vec![(1600, 900)], 0, None, "preview"),
+        ("preview-timed", vec![(1600, 900)], 0, Some((209.5,260.0)), "preview"),
         ("preview-save-failed", vec![], 0, None, "failure"),
     ];
     for (name, shots, selected, cursor, action) in cases {
         let mut h = H::new();
         h.app.settings.pet = false;
         h.app.settings.notifications = false;
+        h.media = crate::smtc::NowPlaying { source:"cloudmusic.exe".into(), title: "布局测试音乐".into(), playing: true, playback_type: crate::smtc::MediaKind::Music, ..Default::default() };
+        if action == "glass" { h.app.settings.skin = crate::model::Skin::GlassDark; }
         let mut raster = crate::preview_raster::Raster::new(cw, ch);
         let root = library_with(&mut h, &shots);
         if action == "failure" {
@@ -329,6 +545,7 @@ fn screenshot_layout_gallery() {
             if ready && frames < 1000 {
                 for _ in 0..selected { h.app.shots.step(1); }
                 if action == "delete" { h.app.shots.ask_delete(); }
+                if action.starts_with("cleanup") { h.app.shots.preview_cleanup_dialog((action=="cleanup-confirm").then_some(crate::screenshot::cleanup::Scope::All),chrono::NaiveDate::from_ymd_opt(2026,11,8).unwrap()); }
                 frames = 1000;
             }
             if frames > 1060 && ready { break; }

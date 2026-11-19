@@ -1,5 +1,5 @@
 //! 截图后自动展开的预览：8 秒后收起；鼠标进入后保持展开，离开后按离开缓冲收起。
-//! 与验证码预览相同，是覆盖层，不改变用户原先停留的页面。
+//! 成功截图后停留在截图页，预览收起后再次展开仍可继续查看；保存失败时保留原页面。
 use super::*;
 
 const DURATION: f64 = 8.0;
@@ -14,6 +14,8 @@ impl App {
             self.say(if self.shots.failure.is_some() { "截图未能保存：完成当前操作后，再按截图快捷键处理" } else { "截图已保存" });
             return;
         }
+        // 成功截图后把图库设为当前页；不清掉下层等待显示的验证码预览。
+        if self.shots.failure.is_none() { self.jump_page(SCREENSHOT_PAGE); }
         let duration = if self.shots.failure.is_some() { FAILURE_DURATION } else { DURATION };
         let copy = self.take_early_copy(seq);
         self.shots.preview = Some(crate::screenshot_ui::Preview { until: Some(self.t + duration), copy, left_at: None, seq });
@@ -41,6 +43,7 @@ impl App {
 
     pub(crate) fn end_screenshot_preview(&mut self, collapse: bool) {
         if self.shots.preview.take().is_none() { return; }
+        self.shots.dismiss_cleanup();
         self.forced_open_until = 0.0;
         // 预览期间到达的验证码还在有效期内：接着显示验证码预览，不收起。
         if self.mail.preview.is_some() { self.w.target = PW; self.h.target = self.expanded_height(); return; }

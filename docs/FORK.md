@@ -68,8 +68,9 @@ git remote set-url --push upstream DISABLED-never-push-to-upstream
 | 会议邀请的取消与改期 | `mail_invites.rs` | `mail.rs` `Event::Mail{updates}`、`Event::MailboxReset`、`deliver()`；`mail_fetch.rs` `item_with_updates` |
 | 音乐来源选择 | — | `smtc.rs`（`PollCache`、`spawn_poller_with_sources`、`Sources`），`app.rs` `media_control_source`，`main.rs` 媒体控制 |
 | 工资 | `salary.rs`、`salary_ui.rs` | 第 9 页 `SALARY_PAGE = 8`；常驻组件 `bar_layout::SALARY = 10` |
-| 截图与图库 | `screenshot/`、`screenshot_ui.rs`、`screenshot_preview.rs` | 第 10 页 `SCREENSHOT_PAGE = 9`；`tray.rs` 快捷键；`native.rs` `set_screenshot_capturing`；`main.rs`/`app.rs` 截图期间的命中区、光标与全屏隐藏 |
+| 截图与图库 | `screenshot/`、`screenshot_ui.rs`、`screenshot_preview.rs` | 第 10 页 `SCREENSHOT_PAGE = 9`；成功截图上岛后将截图页设为停留页，收起再展开仍显示图库；编辑草稿或保存失败时保留原页；图库和成功预览复用 `app.rs` 的 `page_arrows` 圆形功能翻页箭头，预览主图内缩留出两侧空间；`tray.rs` 快捷键；`native.rs` `set_screenshot_capturing`；`main.rs`/`app.rs` 截图期间的命中区、光标与全屏隐藏 |
 | 截图标注 | `screenshot/annotate.rs` | — |
+| 截图批量清理 | `screenshot/cleanup.rs` | `screenshot_ui.rs` 五种日期范围与数量确认；`main.rs` 后台串行移入回收站并回传部分成功/取消结果；工具按钮位于缩略图两侧，扫描代次随保存和清理失效 |
 | 拖动边缘调大小 | `island_resize.rs` | `app.rs` 悬停判断与 `resize_input` |
 | 展开收起更流畅 | — | `native.rs` `next_region`（形变途中区域只扩大），`main.rs` `DwmFlush` 节奏，`app.rs` `FrameOut::morphing` |
 | 歌词岛播放控制 | — | `app.rs` `shared_header`、`lyric_controls_rect` |

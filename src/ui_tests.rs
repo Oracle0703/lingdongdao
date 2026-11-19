@@ -1718,9 +1718,8 @@ fn navigation_wraps_between_visible_pages_and_notification_settings_remain_acces
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);h.click(H::local(21.0,68.0));assert_eq!(h.app.page,crate::app::SYSTEM_PAGE);
     h.hover(H::local(300.0,60.0),0.8);h.click(H::local(21.0,68.0));assert_eq!(h.app.page,crate::app::HOURGLASS_PAGE);
     h.hover(H::local(300.0,60.0),0.8);h.click(H::local(21.0,68.0));assert_eq!(h.app.page,crate::app::SCREENSHOT_PAGE);
-    // 截图页不画翻页箭头（左右箭头用来切换截图）；用标题行滚轮或页码豆翻页。
-    h.hover(H::local(300.0,60.0),0.8);h.click(H::local(398.0,68.0));assert_eq!(h.app.page,crate::app::SCREENSHOT_PAGE);
-    h.hover(H::local(210.0,18.0),0.3);h.wheel(-40.0);assert_eq!(h.app.page,crate::app::HOURGLASS_PAGE);
+    // 截图页复用全局翻页箭头，图片上的切图箭头位于预览内部。
+    h.hover(H::local(300.0,60.0),0.8);h.click(H::local(398.0,68.0));assert_eq!(h.app.page,crate::app::HOURGLASS_PAGE);
     h.hover(H::local(210.0,18.0),0.25);h.wheel(-40.0);assert_eq!(h.app.page,crate::app::SYSTEM_PAGE);
     h.hover(H::local(210.0,18.0),0.25);h.wheel(-40.0);assert_eq!(h.app.page,0);
     h.app.open_settings_category(3);assert!(h.app.settings_open);assert_eq!(h.app.settings_tab,6);
